@@ -1,0 +1,6 @@
+{
+  "name": "Click to Train",
+  "description": "An interactive AI-powered web scraping assistant that lets you select web elements as context for data extraction.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
