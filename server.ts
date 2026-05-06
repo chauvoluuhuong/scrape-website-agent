@@ -4,6 +4,8 @@ import path from "path";
 import axios from "axios";
 import * as cheerio from "cheerio";
 import { fileURLToPath } from "url";
+import puppeteer from "puppeteer";
+import { GoogleGenAI } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,6 +15,122 @@ async function startServer() {
   const PORT = 3000;
 
   app.use(express.json());
+
+  // SSE endpoint for AI scraping
+  app.post("/api/scrape", async (req, res) => {
+    // Keep alive for SSE
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    const sendEvent = (type: string, data: any) => {
+      res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const { url, prompt, systemPrompt, selectedElements, selectedModel } = req.body;
+    
+    if (!url || !prompt) {
+      sendEvent('error', { message: 'URL and prompt are required' });
+      res.end();
+      return;
+    }
+
+    const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+    let browser;
+
+    try {
+      browser = await puppeteer.launch({ 
+        headless: true,
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
+      });
+      const page = await browser.newPage();
+      
+      sendEvent('step', { type: 'action', content: `Navigating to ${url}...`, timestamp: Date.now() });
+      await page.goto(url, { waitUntil: 'networkidle2' });
+
+      let currentPrompt = prompt;
+      let isFinished = false;
+      let loopCount = 0;
+      const MAX_LOOPS = 10;
+
+      while (!isFinished && loopCount < MAX_LOOPS) {
+        loopCount++;
+
+        const currentHtml = await page.content();
+        // optionally remove script and style tags to make it smaller
+        const $ = cheerio.load(currentHtml);
+        $('script, style, svg, img').remove();
+        const cleanHtml = $.html();
+        const snapshot = cleanHtml.substring(0, 15000);
+
+        const contextStr = selectedElements
+          .map((el: any) => `Element: ${el.tag}\nSelector: ${el.selector}\nDescription: ${el.userDescription || "No description provided"}\nContent Sneak-peek: ${el.text}`)
+          .join("\n\n---\n\n");
+
+        const systemInstruction = `
+          ${systemPrompt}
+
+          Example Elements (Guidance):
+          ${contextStr || "No specific items pinned."}
+        `;
+
+        const userMessage = `
+          User Goal: "${currentPrompt}"
+          
+          Current Page URL: ${page.url()}
+          Current Page Snapshot: 
+          ${snapshot}
+
+          If you have already performed actions, consider the current state.
+          RETURN A VALID JSON OBJECT ONLY.
+        `;
+
+        sendEvent('step', { type: 'thought', content: 'Agent is reasoning...', timestamp: Date.now() });
+
+        const response = await ai.models.generateContent({
+          model: selectedModel || "gemini-2.0-flash",
+          contents: [{ role: "user", parts: [{ text: userMessage }] }],
+          config: {
+            systemInstruction: { parts: [{ text: systemInstruction }] },
+            responseMimeType: "application/json"
+          },
+        });
+
+        const resultText = response.text || "{}";
+        const json = JSON.parse(resultText);
+
+        sendEvent('step', { type: 'thought', content: json.thought, timestamp: Date.now() });
+
+        if (json.action === "EXTRACT") {
+          sendEvent('result', { data: JSON.stringify(json.data, null, 2) });
+          isFinished = true;
+          sendEvent('step', { type: 'result', content: 'Data successfully extracted.', timestamp: Date.now() });
+        } else if (json.action === "NAVIGATE") {
+          sendEvent('step', { type: 'action', content: `Navigating to ${json.url}...`, timestamp: Date.now() });
+          await page.goto(json.url, { waitUntil: 'networkidle2' });
+          await new Promise(r => setTimeout(r, 2000));
+        } else if (json.action === "CLICK") {
+          sendEvent('step', { type: 'action', content: `Clicking on ${json.selector}`, timestamp: Date.now() });
+          await page.click(json.selector).catch(e => sendEvent('error', { message: 'Click failed: ' + e.message }));
+          await new Promise(r => setTimeout(r, 2000));
+        } else if (json.action === "TYPE") {
+          sendEvent('step', { type: 'action', content: `Typing "${json.value}" into ${json.selector}`, timestamp: Date.now() });
+          await page.type(json.selector, json.value).catch(e => sendEvent('error', { message: 'Type failed: ' + e.message }));
+          await new Promise(r => setTimeout(r, 2000));
+        }
+      }
+
+    } catch (err: any) {
+      console.error(err);
+      sendEvent('error', { message: err.message || 'Scrape error' });
+    } finally {
+      if (browser) {
+        await browser.close();
+      }
+      res.end();
+    }
+  });
 
   // Proxy endpoint to fetch external websites and bypass CORS
   app.get("/api/proxy", async (req, res) => {
@@ -47,19 +165,7 @@ async function startServer() {
             let isSelectMode = false;
             
             const style = document.createElement('style');
-            style.innerHTML = \`
-              .ctt-hover {
-                outline: 2px dashed #3b82f6 !important;
-                background-color: rgba(59, 130, 246, 0.1) !important;
-                cursor: crosshair !important;
-                z-index: 2147483647 !important;
-              }
-              .ctt-selected {
-                outline: 2px solid #ef4444 !important;
-                background-color: rgba(239, 68, 68, 0.15) !important;
-                z-index: 2147483646 !important;
-              }
-            \`;
+            style.innerHTML = ".ctt-hover { outline: 2px dashed #3b82f6 !important; background-color: rgba(59, 130, 246, 0.1) !important; cursor: crosshair !important; z-index: 2147483647 !important; } .ctt-selected { outline: 2px solid #ef4444 !important; background-color: rgba(239, 68, 68, 0.15) !important; z-index: 2147483646 !important; }";
             document.head.appendChild(style);
 
             window.addEventListener('message', (e) => {

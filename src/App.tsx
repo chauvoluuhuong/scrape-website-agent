@@ -38,7 +38,7 @@ interface AgentStep {
   timestamp: number;
 }
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
+// No longer doing AI here
 
 export default function App() {
   const [url, setUrl] = useState("https://news.ycombinator.com");
@@ -151,133 +151,90 @@ export default function App() {
     setAgentSteps([]);
     setResult(null);
 
-    let currentPrompt = prompt;
-    let isFinished = false;
-    let loopCount = 0;
-    const MAX_LOOPS = 10;
+    try {
+      const response = await fetch("/api/scrape", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url,
+          prompt,
+          systemPrompt,
+          selectedElements,
+          selectedModel,
+        }),
+      });
 
-    // We store the current HTML in a mutable way for the loop
-    let currentHtml = htmlContent;
-
-    while (!isFinished && loopCount < MAX_LOOPS) {
-      loopCount++;
-      const contextStr = selectedElements
-        .map(
-          (el) =>
-            `Element: ${el.tag}\nSelector: ${el.selector}\nDescription: ${el.userDescription || "No description provided"}\nContent Sneak-peek: ${el.text}\nHTML Snippet: ${el.html}`,
-        )
-        .join("\n\n---\n\n");
-
-      const snapshot = currentHtml.substring(0, 15000);
-
-      const fullPrompt = `
-        ${systemPrompt}
-
-        User Goal: "${currentPrompt}"
-        
-        Example Elements (Guidance):
-        ${contextStr || "No specific items pinned."}
-        
-        Current Page Snapshot (URL: ${url}): 
-        ${snapshot}
-
-        If you have already performed actions, consider the current state.
-        RETURN A VALID JSON OBJECT ONLY.
-      `;
-
-      try {
-        const response = await ai.models.generateContent({
-          model: selectedModel,
-          contents: [{ role: "user", parts: [{ text: fullPrompt }] }],
-          config: { responseMimeType: "application/json" },
-        });
-
-        const text = response.text || "{}";
-        const json = JSON.parse(text);
-        console.log('json: ', json)
-        setAgentSteps((prev) => [
-          ...prev,
-          {
-            id: Math.random().toString(36),
-            type: "thought",
-            content: json.thought,
-            timestamp: Date.now(),
-          },
-        ]);
-
-        if (json.action === "EXTRACT") {
-          setResult(JSON.stringify(json.data, null, 2));
-          isFinished = true;
-          setAgentSteps((prev) => [
-            ...prev,
-            {
-              id: Math.random().toString(36),
-              type: "result",
-              content: "Data successfully extracted.",
-              timestamp: Date.now(),
-            },
-          ]);
-        } else if (json.action === "NAVIGATE") {
-          setAgentSteps((prev) => [
-            ...prev,
-            {
-              id: Math.random().toString(36),
-              type: "action",
-              content: `Navigating to ${json.url}...`,
-              timestamp: Date.now(),
-            },
-          ]);
-          setUrl(json.url);
-          // Special fetch for navigation that updates the state
-          const res = await fetch(
-            `/api/proxy?url=${encodeURIComponent(json.url)}`,
-          );
-          currentHtml = await res.text();
-          setHtmlContent(currentHtml);
-          await new Promise((r) => setTimeout(r, 2000));
-        } else if (json.action === "CLICK" || json.action === "TYPE") {
-          setAgentSteps((prev) => [
-            ...prev,
-            {
-              id: Math.random().toString(36),
-              type: "action",
-              content: `${json.action} on ${json.selector}`,
-              timestamp: Date.now(),
-            },
-          ]);
-
-          iframeRef.current?.contentWindow?.postMessage(
-            {
-              type: "EXECUTE_ACTION",
-              action: json.action,
-              selector: json.selector,
-              value: json.value,
-            },
-            "*",
-          );
-
-          // After interaction, wait for possible render
-          await new Promise((r) => setTimeout(r, 2500));
-          // Note: In a real proxy, we'd re-capture the DOM here.
-          // Since it's an iframe doc, we'll try to get the latest HTML if possible
-          // But for this demo, we'll rely on the AI's internal state unless navigation occurs.
-        }
-      } catch (err) {
-        console.error(err);
-        setAgentSteps((prev) => [
-          ...prev,
-          {
-            id: Math.random().toString(36),
-            type: "error",
-            content: "AI failed to process. Retrying or stopping.",
-            timestamp: Date.now(),
-          },
-        ]);
-        break;
+      if (!response.body) {
+        throw new Error("No response body");
       }
-    }
 
-    setIsScraping(false);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      // Hacky SSE parser
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        
+        buffer += decoder.decode(value, { stream: true });
+        
+        const events = buffer.split("\n\n");
+        buffer = events.pop() || ""; // Keep the incomplete event in the buffer
+
+        for (const eventStr of events) {
+          if (!eventStr.trim()) continue;
+          
+          const lines = eventStr.split("\n");
+          let eventType = "message";
+          let eventData = "";
+          
+          for (const line of lines) {
+            if (line.startsWith("event: ")) {
+              eventType = line.slice(7).trim();
+            } else if (line.startsWith("data: ")) {
+              eventData = line.slice(6).trim();
+            }
+          }
+
+          if (eventData) {
+            const data = JSON.parse(eventData);
+            
+            if (eventType === "step") {
+              setAgentSteps((prev) => [
+                ...prev,
+                { id: Math.random().toString(36), ...data },
+              ]);
+            } else if (eventType === "result") {
+              setResult(data.data);
+            } else if (eventType === "error") {
+              setAgentSteps((prev) => [
+                ...prev,
+                {
+                  id: Math.random().toString(36),
+                  type: "error",
+                  content: data.message,
+                  timestamp: Date.now(),
+                },
+              ]);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.error("Scrape error:", err);
+      setAgentSteps((prev) => [
+        ...prev,
+        {
+          id: Math.random().toString(36),
+          type: "error",
+          content: "Failed to connect to scraping service.",
+          timestamp: Date.now(),
+        },
+      ]);
+    } finally {
+      setIsScraping(false);
+    }
   };
 
   return (
