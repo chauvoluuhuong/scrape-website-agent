@@ -77,6 +77,30 @@ async function startServer() {
                   }
                 });
               }
+              
+              // NEW: Action Execution
+              if (e.data.type === 'EXECUTE_ACTION') {
+                const { action, selector, value } = e.data;
+                const el = document.querySelector(selector);
+                if (!el) {
+                  window.parent.postMessage({ type: 'ACTION_FAILED', error: 'Element not found: ' + selector }, '*');
+                  return;
+                }
+
+                try {
+                  if (action === 'CLICK') {
+                    el.click();
+                    window.parent.postMessage({ type: 'ACTION_SUCCESS', action: 'CLICK' }, '*');
+                  } else if (action === 'TYPE') {
+                    el.value = value;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    window.parent.postMessage({ type: 'ACTION_SUCCESS', action: 'TYPE' }, '*');
+                  }
+                } catch (err) {
+                  window.parent.postMessage({ type: 'ACTION_FAILED', error: err.message }, '*');
+                }
+              }
             });
 
             document.addEventListener('mouseover', (e) => {

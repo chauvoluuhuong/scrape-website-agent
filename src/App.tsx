@@ -19,6 +19,7 @@ import {
   ChevronRight,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
+import { DEFAULT_SYSTEM_PROMPT, MODELS } from "./constants";
 
 // --- Types ---
 interface SelectedElement {
@@ -30,10 +31,17 @@ interface SelectedElement {
   userDescription?: string;
 }
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+interface AgentStep {
+  id: string;
+  type: "thought" | "action" | "error" | "result";
+  content: string;
+  timestamp: number;
+}
+
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
 
 export default function App() {
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState("https://news.ycombinator.com");
   const [isLoading, setIsLoading] = useState(false);
   const [htmlContent, setHtmlContent] = useState("");
   const [isSelectMode, setIsSelectMode] = useState(false);
@@ -42,35 +50,14 @@ export default function App() {
   );
   const [isContextOpen, setIsContextOpen] = useState(false);
   const [prompt, setPrompt] = useState("");
-  const [systemPrompt, setSystemPrompt] = useState(
-    `You are a professional web scraping assistant. Your goal is to transform unstructured website data into structured insights based on the user's specific requests and the example elements they have identified.\n
-     You should response in a list of json objects. 
-    `,
-  );
+  const [systemPrompt, setSystemPrompt] = useState(DEFAULT_SYSTEM_PROMPT);
   const [selectedModel, setSelectedModel] = useState("gemini-2.0-flash-001");
   const [isScraping, setIsScraping] = useState(false);
+  const [agentSteps, setAgentSteps] = useState<AgentStep[]>([]);
   const [result, setResult] = useState<string | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
-
-  const models = [
-    {
-      id: "gemini-3.1-pro-preview",
-      name: "Gemini 3.1 Pro Preview",
-      desc: "Most capable model with advanced reasoning",
-    },
-    {
-      id: "gemini-3-flash-preview",
-      name: "Gemini 3 Flash Preview",
-      desc: "Balanced speed and performance",
-    },
-    {
-      id: "gemini-3.1-flash-lite-preview",
-      name: "Gemini 3.1 Flash Lite Preview",
-      desc: "Fast and efficient for quick tasks",
-    },
-  ];
 
   // Listen for signals from the injected script
   useEffect(() => {
@@ -87,6 +74,18 @@ export default function App() {
         setSelectedElements((prev) =>
           prev.filter((el) => el.selector !== selector),
         );
+      } else if (event.data?.type === "ACTION_SUCCESS") {
+        console.log("Action performed successfully:", event.data.action);
+      } else if (event.data?.type === "ACTION_FAILED") {
+        setAgentSteps((prev) => [
+          ...prev,
+          {
+            id: Math.random().toString(36),
+            type: "error",
+            content: `Action failed: ${event.data.error}`,
+            timestamp: Date.now(),
+          },
+        ]);
       }
     };
 
@@ -128,9 +127,7 @@ export default function App() {
 
   const updateElementDescription = (id: string, description: string) => {
     setSelectedElements((prev) =>
-      prev.map((el) =>
-        el.id === id ? { ...el, userDescription: description } : el,
-      ),
+      prev.map((el) => (el.id === id ? { ...el, userDescription: description } : el)),
     );
   };
 
@@ -151,45 +148,136 @@ export default function App() {
   const runScrape = async () => {
     if (!prompt) return;
     setIsScraping(true);
-    setResult("");
+    setAgentSteps([]);
+    setResult(null);
 
-    const contextStr = selectedElements
-      .map(
-        (el) =>
-          `Element: ${el.tag}\nSelector: ${el.selector}\nDescription: ${el.userDescription || "No description provided"}\nContent Sneak-peek: ${el.text}\nHTML Snippet: ${el.html}`,
-      )
-      .join("\n\n---\n\n");
+    let currentPrompt = prompt;
+    let isFinished = false;
+    let loopCount = 0;
+    const MAX_LOOPS = 10;
 
-    console.log("contextStr: ", contextStr);
+    // We store the current HTML in a mutable way for the loop
+    let currentHtml = htmlContent;
 
-    const fullPrompt = `
-      ${systemPrompt}
+    while (!isFinished && loopCount < MAX_LOOPS) {
+      loopCount++;
+      const contextStr = selectedElements
+        .map(
+          (el) =>
+            `Element: ${el.tag}\nSelector: ${el.selector}\nDescription: ${el.userDescription || "No description provided"}\nContent Sneak-peek: ${el.text}\nHTML Snippet: ${el.html}`,
+        )
+        .join("\n\n---\n\n");
 
-      Website URL: ${url}
-      
-      User Extraction Request: "${prompt}"
-      
-      Example Elements selected by user:
-      ${contextStr || "No specific items pinned. Analyze the broad page structure."}
-      
-      HTML Snapshot (Top part of body): 
-      ${htmlContent.substring(0, 15000)} ... (truncated)
+      const snapshot = currentHtml.substring(0, 15000);
 
-      Return the extracted data formatted clearly.
-    `;
+      const fullPrompt = `
+        ${systemPrompt}
 
-    try {
-      const response = await ai.models.generateContent({
-        model: selectedModel,
-        contents: fullPrompt,
-      });
-      setResult(response.text || "No result returned");
-    } catch (err) {
-      console.error(err);
-      setResult("Error during AI extraction. Check console for details.");
-    } finally {
-      setIsScraping(false);
+        User Goal: "${currentPrompt}"
+        
+        Example Elements (Guidance):
+        ${contextStr || "No specific items pinned."}
+        
+        Current Page Snapshot (URL: ${url}): 
+        ${snapshot}
+
+        If you have already performed actions, consider the current state.
+        RETURN A VALID JSON OBJECT ONLY.
+      `;
+
+      try {
+        const response = await ai.models.generateContent({
+          model: selectedModel,
+          contents: [{ role: "user", parts: [{ text: fullPrompt }] }],
+          config: { responseMimeType: "application/json" },
+        });
+
+        const text = response.text || "{}";
+        const json = JSON.parse(text);
+        console.log('json: ', json)
+        setAgentSteps((prev) => [
+          ...prev,
+          {
+            id: Math.random().toString(36),
+            type: "thought",
+            content: json.thought,
+            timestamp: Date.now(),
+          },
+        ]);
+
+        if (json.action === "EXTRACT") {
+          setResult(JSON.stringify(json.data, null, 2));
+          isFinished = true;
+          setAgentSteps((prev) => [
+            ...prev,
+            {
+              id: Math.random().toString(36),
+              type: "result",
+              content: "Data successfully extracted.",
+              timestamp: Date.now(),
+            },
+          ]);
+        } else if (json.action === "NAVIGATE") {
+          setAgentSteps((prev) => [
+            ...prev,
+            {
+              id: Math.random().toString(36),
+              type: "action",
+              content: `Navigating to ${json.url}...`,
+              timestamp: Date.now(),
+            },
+          ]);
+          setUrl(json.url);
+          // Special fetch for navigation that updates the state
+          const res = await fetch(
+            `/api/proxy?url=${encodeURIComponent(json.url)}`,
+          );
+          currentHtml = await res.text();
+          setHtmlContent(currentHtml);
+          await new Promise((r) => setTimeout(r, 2000));
+        } else if (json.action === "CLICK" || json.action === "TYPE") {
+          setAgentSteps((prev) => [
+            ...prev,
+            {
+              id: Math.random().toString(36),
+              type: "action",
+              content: `${json.action} on ${json.selector}`,
+              timestamp: Date.now(),
+            },
+          ]);
+
+          iframeRef.current?.contentWindow?.postMessage(
+            {
+              type: "EXECUTE_ACTION",
+              action: json.action,
+              selector: json.selector,
+              value: json.value,
+            },
+            "*",
+          );
+
+          // After interaction, wait for possible render
+          await new Promise((r) => setTimeout(r, 2500));
+          // Note: In a real proxy, we'd re-capture the DOM here.
+          // Since it's an iframe doc, we'll try to get the latest HTML if possible
+          // But for this demo, we'll rely on the AI's internal state unless navigation occurs.
+        }
+      } catch (err) {
+        console.error(err);
+        setAgentSteps((prev) => [
+          ...prev,
+          {
+            id: Math.random().toString(36),
+            type: "error",
+            content: "AI failed to process. Retrying or stopping.",
+            timestamp: Date.now(),
+          },
+        ]);
+        break;
+      }
     }
+
+    setIsScraping(false);
   };
 
   return (
@@ -266,43 +354,102 @@ export default function App() {
       {/* Main Layout */}
       <main className="flex-1 flex flex-col overflow-hidden">
         {/* Top: Web Canvas */}
-        <div className="flex-1 bg-[#F5F5F7] p-4 relative overflow-hidden">
-          {!htmlContent ? (
-            <div className="absolute inset-0 flex flex-col items-center justify-center p-12 text-center bg-white">
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                className="max-w-md"
-              >
-                <Sparkles className="w-10 h-10 text-blue-500 mx-auto mb-6" />
-                <h2 className="text-xl font-bold mb-3 italic">
-                  Visual Training Context
-                </h2>
-                <p className="text-gray-500 text-sm mb-6">
-                  Enter a URL to begin pinning example elements for the AI.
-                </p>
-              </motion.div>
-            </div>
-          ) : (
-            <div className="h-full w-full relative bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
-              <iframe
-                ref={iframeRef}
-                srcDoc={htmlContent}
-                className="w-full h-full border-none"
-                title="Scraped Website"
-              />
-              {isSelectMode && (
-                <div className="absolute top-4 left-1/2 -translate-x-1/2 bg-[#141414]/90 backdrop-blur-md text-white px-4 py-2 rounded-full text-[10px] font-bold tracking-wider flex items-center gap-3 shadow-2xl z-20 pointer-events-none">
-                  <span className="w-1.5 h-1.5 bg-blue-500 rounded-full animate-pulse" />
-                  PINNING MODE ACTIVE
-                </div>
-              )}
+        <div className="flex-1 bg-[#F5F5F7] p-4 relative flex gap-4 overflow-hidden">
+          <div className="flex-1 relative overflow-hidden">
+            {!htmlContent ? (
+              <div className="absolute inset-0 flex flex-col items-center justify-center p-12 text-center bg-white rounded-xl">
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  className="max-w-md"
+                >
+                  <Sparkles className="w-10 h-10 text-blue-500 mx-auto mb-6" />
+                  <h2 className="text-xl font-bold mb-3 italic">
+                    Visual Training Context
+                  </h2>
+                  <p className="text-gray-500 text-sm mb-6">
+                    Enter a URL to begin pinning example elements for the AI.
+                  </p>
+                </motion.div>
+              </div>
+            ) : (
+              <div className="h-full w-full relative bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+                <iframe
+                  ref={iframeRef}
+                  srcDoc={htmlContent}
+                  className="w-full h-full border-none"
+                  title="Scraped Website"
+                />
+                {isSelectMode && (
+                  <div className="absolute top-4 left-1/2 -translate-x-1/2 bg-[#141414]/90 backdrop-blur-md text-white px-4 py-2 rounded-full text-[10px] font-bold tracking-wider flex items-center gap-3 shadow-2xl z-20 pointer-events-none">
+                    <span className="w-1.5 h-1.5 bg-blue-500 rounded-full animate-pulse" />
+                    PINNING MODE ACTIVE
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Agent Steps Side Panel */}
+          {(isScraping || agentSteps.length > 0) && (
+            <div className="w-72 bg-white rounded-xl border border-gray-200 flex flex-col shadow-sm overflow-hidden">
+              <div className="p-4 border-b border-gray-100 bg-gray-50/50 flex items-center justify-between">
+                <h3 className="text-[10px] font-black uppercase tracking-widest text-gray-400">
+                  Agent Execution Log
+                </h3>
+                {isScraping && (
+                  <Loader2 className="w-3 h-3 animate-spin text-blue-500" />
+                )}
+              </div>
+              <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                {agentSteps.map((step) => (
+                  <div key={step.id} className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span
+                        className={`text-[9px] font-bold uppercase tracking-tighter ${
+                          step.type === "thought"
+                            ? "text-purple-500"
+                            : step.type === "action"
+                              ? "text-blue-500"
+                              : step.type === "error"
+                                ? "text-red-500"
+                                : "text-green-500"
+                        }`}
+                      >
+                        {step.type}
+                      </span>
+                      <span className="text-[8px] text-gray-300">
+                        {new Date(step.timestamp).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          second: "2-digit",
+                        })}
+                      </span>
+                    </div>
+                    <p className="text-xs text-gray-600 leading-relaxed bg-gray-50 p-2 rounded-lg border border-gray-100">
+                      {step.content}
+                    </p>
+                  </div>
+                ))}
+                {isScraping && (
+                  <div className="flex items-center gap-2 p-2">
+                    <div className="flex gap-1">
+                      <div className="w-1 h-1 bg-blue-300 rounded-full animate-bounce [animation-delay:-0.3s]" />
+                      <div className="w-1 h-1 bg-blue-300 rounded-full animate-bounce [animation-delay:-0.15s]" />
+                      <div className="w-1 h-1 bg-blue-300 rounded-full animate-bounce" />
+                    </div>
+                    <span className="text-[10px] text-gray-400 italic">
+                      Agent is reasoning...
+                    </span>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
 
         {/* Bottom: Chat-style Control Panel */}
-        <div className="border-t border-gray-200 bg-white p-6">
+        <div className="border-t border-gray-200 bg-white p-6 h-[20vh] overflow-y-auto">
           <div className="max-w-4xl mx-auto relative">
             {selectedElements.length > 0 && (
               <div className="flex flex-col gap-3 mb-4">
@@ -439,7 +586,7 @@ export default function App() {
                     AI Engine Selection
                   </label>
                   <div className="grid grid-cols-1 gap-2">
-                    {models.map((m) => (
+                    {MODELS.map((m) => (
                       <button
                         key={m.id}
                         onClick={() => setSelectedModel(m.id)}
